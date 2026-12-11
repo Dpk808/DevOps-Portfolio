@@ -44,6 +44,12 @@ const LiveBackground: React.FC = () => {
       baseSpeed: number;
       color: string;
       isAccent: boolean;
+      orbitAngle: number;
+      orbitRadius: number;
+      orbitSpeed: number;
+      orbitStrength: number;
+      orbitEngaged: boolean;
+      orbitReleaseRemaining: number;
     };
     const particles: Particle[] = [];
     const PARTICLE_COUNT = Math.max(20, Math.floor((width * height) / 65000));
@@ -64,8 +70,85 @@ const LiveBackground: React.FC = () => {
         baseSpeed: 0.2 + Math.random() * 0.9,
         color: particleColor,
         isAccent,
+        orbitAngle: 0,
+        orbitRadius: 0,
+        orbitSpeed: 0,
+        orbitStrength: 0,
+        orbitEngaged: false,
+        orbitReleaseRemaining: 0,
       });
     }
+
+    let blackHole: { x: number; y: number } | null = null;
+    let recentClicks: { x: number; y: number; time: number }[] = [];
+    const ORBIT_RELEASE_DURATION = 1.8;
+    const ORBIT_RANGE = 280;
+    const MIN_ORBIT_RADIUS = 70;
+
+    const onClick = (e: MouseEvent) => {
+      const target = e.target;
+      const isInteractive =
+        target instanceof Element &&
+        target.closest(
+          "a, button, input, textarea, select, [role='button'], .cert-card, .card, .bg-card, .glass"
+        );
+      const textRange = document.caretRangeFromPoint(e.clientX, e.clientY);
+      const textNode = textRange?.startContainer;
+      let clickedText = false;
+      if (textNode instanceof Text && textNode.length > 0) {
+        const offset = Math.min(textRange.startOffset, textNode.length - 1);
+        const characterRange = document.createRange();
+        characterRange.setStart(textNode, offset);
+        characterRange.setEnd(textNode, offset + 1);
+        const bounds = characterRange.getBoundingClientRect();
+        clickedText =
+          bounds.width > 0 &&
+          bounds.height > 0 &&
+          e.clientX >= bounds.left &&
+          e.clientX <= bounds.right &&
+          e.clientY >= bounds.top &&
+          e.clientY <= bounds.bottom;
+      }
+
+      if (isInteractive || clickedText) {
+        recentClicks = [];
+        return;
+      }
+
+      const now = performance.now();
+      const previousClick = recentClicks[recentClicks.length - 1];
+      if (
+        previousClick &&
+        (now - previousClick.time > 750 ||
+          Math.hypot(e.clientX - previousClick.x, e.clientY - previousClick.y) > 60)
+      ) {
+        recentClicks = [];
+      }
+
+      recentClicks.push({ x: e.clientX, y: e.clientY, time: now });
+      if (recentClicks.length < 3) return;
+
+      if (blackHole) {
+        blackHole = null;
+        for (const p of particles) {
+          if (p.orbitStrength > 0.05) {
+            const tangentialSpeed = Math.min(3, (p.orbitSpeed * p.orbitRadius) / 60);
+            p.vx =
+              p.vx * (1 - p.orbitStrength) -
+              Math.sin(p.orbitAngle) * tangentialSpeed * p.orbitStrength;
+            p.vy =
+              p.vy * (1 - p.orbitStrength) +
+              Math.cos(p.orbitAngle) * tangentialSpeed * p.orbitStrength;
+            p.orbitReleaseRemaining = ORBIT_RELEASE_DURATION;
+          }
+          p.orbitStrength = 0;
+          p.orbitEngaged = false;
+        }
+      } else {
+        blackHole = { x: e.clientX, y: e.clientY };
+      }
+      recentClicks = [];
+    };
 
     let mouseX: number | null = null;
     let mouseY: number | null = null;
@@ -89,6 +172,7 @@ const LiveBackground: React.FC = () => {
 
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseleave", onLeave);
+    window.addEventListener("click", onClick);
 
     let lastTime = performance.now();
     let lastPulse = performance.now();
@@ -135,9 +219,22 @@ const LiveBackground: React.FC = () => {
           }
         }
 
+        if (blackHole) {
+          const dx = p.x - blackHole.x;
+          const dy = p.y - blackHole.y;
+          const dist = Math.hypot(dx, dy) + 0.001;
+          if (dist < ORBIT_RANGE) {
+            const gravity = (1 - dist / ORBIT_RANGE) * 2.8;
+            p.vx -= (dx / dist) * gravity * dt * 12;
+            p.vy -= (dy / dist) * gravity * dt * 12;
+          }
+        }
+
         // velocity damping
-        p.vx *= 0.985;
-        p.vy *= 0.985;
+        const releaseProgress = p.orbitReleaseRemaining / ORBIT_RELEASE_DURATION;
+        const damping = 0.985 - releaseProgress * 0.01;
+        p.vx *= damping;
+        p.vy *= damping;
 
         // move
         p.x += p.vx;
@@ -148,6 +245,59 @@ const LiveBackground: React.FC = () => {
         if (p.x > width + 60) p.x = -60;
         if (p.y < -60) p.y = height + 60;
         if (p.y > height + 60) p.y = -60;
+
+        if (blackHole) {
+          let dx = p.x - blackHole.x;
+          let dy = p.y - blackHole.y;
+          let dist = Math.hypot(dx, dy);
+          if (dist < MIN_ORBIT_RADIUS) {
+            const angle = dist > 0 ? Math.atan2(dy, dx) : p.orbitAngle;
+            p.x = blackHole.x + Math.cos(angle) * MIN_ORBIT_RADIUS;
+            p.y = blackHole.y + Math.sin(angle) * MIN_ORBIT_RADIUS;
+            dx = p.x - blackHole.x;
+            dy = p.y - blackHole.y;
+            dist = MIN_ORBIT_RADIUS;
+          }
+
+          const proximity = Math.max(
+            0,
+            Math.min(1, (ORBIT_RANGE - dist) / (ORBIT_RANGE - MIN_ORBIT_RADIUS))
+          );
+          const targetStrength = proximity * proximity * (3 - 2 * proximity);
+          if (!p.orbitEngaged && targetStrength > 0) {
+            p.orbitAngle = Math.atan2(dy, dx);
+            p.orbitRadius = MIN_ORBIT_RADIUS + 20 + Math.random() * 80;
+            const sizeRatio = Math.max(0, Math.min(1, (p.r - 1.4) / 3.8));
+            p.orbitSpeed = 0.78 - sizeRatio * 0.28 + Math.random() * 0.04;
+            p.orbitEngaged = true;
+            p.orbitReleaseRemaining = 0;
+          }
+
+          if (p.orbitEngaged) {
+            p.orbitStrength +=
+              (targetStrength - p.orbitStrength) * Math.min(1, dt * 4);
+            p.orbitAngle += p.orbitSpeed * dt;
+            const orbitX = blackHole.x + Math.cos(p.orbitAngle) * p.orbitRadius;
+            const orbitY = blackHole.y + Math.sin(p.orbitAngle) * p.orbitRadius;
+            p.x += (orbitX - p.x) * p.orbitStrength;
+            p.y += (orbitY - p.y) * p.orbitStrength;
+
+            dx = p.x - blackHole.x;
+            dy = p.y - blackHole.y;
+            dist = Math.hypot(dx, dy);
+            if (dist < MIN_ORBIT_RADIUS) {
+              const angle = dist > 0 ? Math.atan2(dy, dx) : p.orbitAngle;
+              p.x = blackHole.x + Math.cos(angle) * MIN_ORBIT_RADIUS;
+              p.y = blackHole.y + Math.sin(angle) * MIN_ORBIT_RADIUS;
+            }
+
+            if (targetStrength === 0 && p.orbitStrength < 0.005) {
+              p.orbitStrength = 0;
+              p.orbitEngaged = false;
+            }
+          }
+        }
+        p.orbitReleaseRemaining = Math.max(0, p.orbitReleaseRemaining - dt);
 
         // draw particle with glow
         ctx.beginPath();
@@ -167,23 +317,70 @@ const LiveBackground: React.FC = () => {
         for (let j = i + 1; j < particles.length; j++) {
           const a = particles[i];
           const b = particles[j];
+          const orbitingPair = a.orbitStrength > 0.05 || b.orbitStrength > 0.05;
+          const connectionDistance = orbitingPair ? 280 : maxDist;
           const dx = a.x - b.x;
           const dy = a.y - b.y;
           const dist = Math.sqrt(dx * dx + dy * dy);
-          if (dist < maxDist) {
+          if (dist < connectionDistance) {
             ctx.beginPath();
             const hasAccent = a.isAccent || b.isAccent;
             ctx.strokeStyle = hasAccent ? accent : a.color === b.color ? a.color : secondary;
             const alpha = hasAccent
-              ? 0.02 + (1 - dist / maxDist) * 0.12
-              : 0.03 + (1 - dist / maxDist) * 0.22;
-            ctx.globalAlpha = alpha * (0.6 + 0.4 * Math.sin(time + (a.seed + b.seed) % 7));
+              ? 0.02 + (1 - dist / connectionDistance) * 0.12
+              : 0.03 + (1 - dist / connectionDistance) * 0.22;
+            const orbitBoost = orbitingPair ? 1.4 : 1;
+            ctx.globalAlpha =
+              alpha * orbitBoost * (0.6 + 0.4 * Math.sin(time + (a.seed + b.seed) % 7));
             ctx.lineWidth = 1.2;
             ctx.moveTo(a.x, a.y);
             ctx.lineTo(b.x, b.y);
             ctx.stroke();
           }
         }
+      }
+
+      if (blackHole) {
+        ctx.globalAlpha = 1;
+        const horizonRadius = 13.8;
+        const eventHorizon = ctx.createRadialGradient(
+          blackHole.x,
+          blackHole.y,
+          horizonRadius * 0.09,
+          blackHole.x,
+          blackHole.y,
+          horizonRadius
+        );
+        eventHorizon.addColorStop(0, "#000000");
+        eventHorizon.addColorStop(0.78, "#020207");
+        eventHorizon.addColorStop(1, "rgba(4, 5, 12, 0.9)");
+        ctx.beginPath();
+        ctx.fillStyle = eventHorizon;
+        ctx.shadowColor = "rgba(255, 220, 170, 0.75)";
+        ctx.shadowBlur = 8;
+        ctx.arc(blackHole.x, blackHole.y, horizonRadius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+
+        ctx.save();
+        ctx.translate(blackHole.x, blackHole.y);
+        ctx.rotate(-0.12);
+        ctx.scale(1, 0.36);
+        ctx.beginPath();
+        ctx.arc(0, 0, 34, 0, Math.PI * 2);
+        ctx.strokeStyle = "#fffdf7";
+        ctx.lineWidth = 3;
+        ctx.shadowColor = "#fff8e9";
+        ctx.shadowBlur = 12;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, 0, 42, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(255, 202, 112, 0.9)";
+        ctx.lineWidth = 1.5;
+        ctx.shadowColor = "#ffd27a";
+        ctx.shadowBlur = 10;
+        ctx.stroke();
+        ctx.restore();
       }
 
       // occasional pulse/burst to keep motion varied
@@ -209,6 +406,7 @@ const LiveBackground: React.FC = () => {
       window.removeEventListener("resize", resize);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseleave", onLeave);
+      window.removeEventListener("click", onClick);
     };
   }, []);
 
